@@ -9,8 +9,10 @@ const badge = { text: '' };
 const notifications = [];
 const calls = [];
 const zoho = {
-  token: 'AT1', reject: null, refreshError: null, inboxUnread: 1, archiveExists: false,
-  inbox: [{ messageId: '101', folderId: '9', sender: 'Mario', fromAddress: 'mario@x.invalid', subject: 'Ciao', summary: 'Il tuo codice è 482915', receivedTime: '1795880000000', status: '0', flagid: 'flag_not_set', threadId: '101' }]
+  token: 'AT1', reject: null, refreshError: null, archiveExists: false,
+  // Like the real API: no unread count on folders, and list "status" values with no documented meaning
+  // (always "1" here on purpose). Read state is only reachable through the status=unread filter.
+  inbox: [{ messageId: '101', folderId: '9', sender: 'Mario', fromAddress: 'mario@x.invalid', subject: 'Ciao', summary: 'Il tuo codice è 482915', receivedTime: '1795880000000', status: '1', _read: false, flagid: 'flag_not_set', threadId: '101' }]
 };
 
 const area = (name) => ({
@@ -71,23 +73,31 @@ globalThis.fetch = async (url, o = {}) => {
   if (p === '/api/accounts') return json(200, [{ accountId: '7', primaryEmailAddress: 'luca@x.invalid', isDefaultAccount: true }]);
   if (p === '/api/accounts/7/folders' && method === 'GET') {
     const f = [
-      { folderId: '9', folderName: 'Inbox', folderType: 'Inbox', unreadCount: zoho.inboxUnread },
-      { folderId: '10', folderName: 'Sent', folderType: 'Sent', unreadCount: 0 },
-      { folderId: '11', folderName: 'Trash', folderType: 'Trash', unreadCount: 0 }
+      { folderId: '9', folderName: 'Inbox', folderType: 'Inbox' },
+      { folderId: '10', folderName: 'Sent', folderType: 'Sent' },
+      { folderId: '11', folderName: 'Trash', folderType: 'Trash' }
     ];
-    if (zoho.archiveExists) f.push({ folderId: '12', folderName: 'Archive', folderType: 'Normal', unreadCount: 0 });
+    if (zoho.archiveExists) f.push({ folderId: '12', folderName: 'Archive', folderType: 'Normal' });
     return json(200, f);
   }
   if (p === '/api/accounts/7/folders' && method === 'POST') { assert.equal(body.folderName, 'Archive'); zoho.archiveExists = true; return json(200, { folderId: '12' }); }
   if (p === '/api/accounts/7/messages/view') {
     const fid = u.searchParams.get('folderId');
-    return json(200, fid === '9' ? zoho.inbox.slice(0, Number(u.searchParams.get('limit'))) : []);
+    let items = fid === '9' ? zoho.inbox : [];
+    if (u.searchParams.get('status') === 'unread') items = items.filter((m) => !m._read);
+    return json(200, items.slice(0, Number(u.searchParams.get('limit'))));
   }
   if (p === '/api/accounts/7/messages/search') { assert.equal(u.searchParams.get('searchKey'), 'entire:ciao'); return json(200, zoho.inbox); }
   if (p === '/api/accounts/7/folders/9/messages/101/details') return json(200, { ...zoho.inbox[0], toAddress: '&lt;luca@x.invalid&gt;' });
   if (p === '/api/accounts/7/folders/9/messages/101/content') return json(200, { content: '<p>Il tuo codice è <b>482915</b></p>' });
   if (p === '/api/accounts/7/folders/9/messages/101/attachmentinfo') return json(200, { attachments: [{ attachmentName: 'a.pdf', attachmentSize: '2048' }] });
-  if (p === '/api/accounts/7/updatemessage') { zoho.lastUpdate = body; return json(200, {}); }
+  if (p === '/api/accounts/7/updatemessage') {
+    zoho.lastUpdate = body;
+    if (body.mode === 'markAsRead' || body.mode === 'markAsUnread') {
+      for (const m of zoho.inbox) if (body.messageId.includes(m.messageId)) m._read = body.mode === 'markAsRead';
+    }
+    return json(200, {});
+  }
   if (p === '/api/accounts/7/folders/9/messages/101' && method === 'DELETE') return json(200, {});
   if (p === '/api/accounts/7/messages' && method === 'POST') { zoho.sent = body; return json(200, { messageId: '555' }); }
   if (p === '/api/accounts/7/folders/11' && method === 'PUT') { assert.equal(body.mode, 'emptyFolder'); return json(200, {}); }
@@ -116,17 +126,21 @@ test('full flow against a fake Zoho', async () => {
 
   // New mail -> notification with the verification code
   zoho.inbox.unshift({ ...zoho.inbox[0], messageId: '102', receivedTime: '1795880100000' });
-  zoho.inboxUnread = 2;
   await send({ action: 'poll' });
   assert.equal(badge.text, '2');
   assert.equal(notifications.length, 1);
   assert.equal(notifications[0].message, 'codeLabel: 482915');
   zoho.inbox.shift();
-  zoho.inboxUnread = 1;
 
+  // One read message next to the unread one: only the unread counts.
+  zoho.inbox.push({ ...zoho.inbox[0], messageId: '100', receivedTime: '1795870000000', _read: true });
   r = await send({ action: 'list', folder: 'inbox' });
   assert.equal(r.result[0].uid, '9:101');
   assert.equal(r.result[0].unread, true);
+  assert.equal(r.result[1].unread, false);
+  assert.equal(store.local.state.unread, 1);
+  assert.equal(badge.text, '1');
+  zoho.inbox.pop();
   assert.equal((await send({ action: 'list', folder: 'inbox', q: 'ciao' })).result.length, 1);
   assert.deepEqual((await send({ action: 'list', folder: 'archive' })).result, []);
 
@@ -138,6 +152,8 @@ test('full flow against a fake Zoho', async () => {
 
   await send({ action: 'read', folder: 'inbox', uids: ['9:101'], read: true });
   assert.deepEqual(zoho.lastUpdate, { mode: 'markAsRead', messageId: ['101'] });
+  assert.equal(badge.text, '', 'badge clears once everything is read');
+  assert.equal((await send({ action: 'list', folder: 'inbox' })).result[0].unread, false);
   await send({ action: 'star', folder: 'inbox', uids: ['9:101'], on: true });
   assert.equal(zoho.lastUpdate.flagid, 'important');
   r = await send({ action: 'archive', folder: 'inbox', uids: ['9:101'] });

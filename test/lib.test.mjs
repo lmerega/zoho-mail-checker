@@ -37,7 +37,9 @@ test('normalizes Zoho messages', () => {
   assert.deepEqual(parseSender('Acme &amp; Co.', 'a@x.invalid'), { name: 'Acme & Co.', address: 'a@x.invalid' });
   assert.deepEqual(parseSender('b@x.invalid', '&lt;b@x.invalid&gt;'), { name: '', address: 'b@x.invalid' });
   const m = normalizeMessage({ messageId: '42', folderId: '9', sender: 'B', fromAddress: 'b@x.invalid', status: '1', flagid: 'flag_not_set', receivedTime: '0', subject: 'Hi &quot;you&quot;' }, 'inbox');
-  assert.equal(m.unread, false);
+  assert.equal(m.unread, false, 'numeric status alone is not trusted');
+  assert.equal(normalizeMessage({ messageId: '42', folderId: '9', status: '1' }, 'inbox', new Set(['42'])).unread, true);
+  assert.equal(normalizeMessage({ messageId: '43', folderId: '9', status: 'unread', flagid: 2, receivedtime: '0' }, 'inbox').starred, true);
   assert.equal(m.starred, false);
   assert.equal(m.subject, 'Hi "you"');
   assert.deepEqual(splitUid(m.uid), { fid: '9', mid: '42' });

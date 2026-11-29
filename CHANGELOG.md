@@ -1,6 +1,12 @@
 # Changelog
 
-## 2.0.0 - unreleased
+## 2.0.1 - unreleased
+
+- Fix: unread count was always 0 and messages could show the wrong read state. Zoho folders carry
+  no unread count and the list's numeric `status` has no documented meaning: both now come from the
+  documented `status=unread` filter (count up to 200).
+
+## 2.0.0 - 2026-11-28
 
 Now for Zoho Mail instead of iCloud Mail (iCloud support removed).
 

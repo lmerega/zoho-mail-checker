@@ -195,18 +195,34 @@ export function parseSender(name, address) {
   return { name: n && n !== a ? n : '', address: a };
 }
 
-export function normalizeMessage(m, folder) {
+// Zoho documents no meaning for the numeric `status` of list items, and folders carry no unread
+// count. What *is* documented is the list filter status=unread, so read/unread always comes from
+// that filter (set of unread message ids). Search results use the strings "read"/"unread".
+const UNREAD_MAX = 200; // documented maximum page size of messages/view
+
+export function normalizeMessage(m, folder, unreadIds = null) {
   const snd = parseSender(m.sender, m.fromAddress);
   const fid = String(m.folderId);
+  const id = String(m.messageId);
+  const received = m.receivedTime ?? m.receivedtime;
+  const flag = m.flagid;
   return {
-    uid: makeUid(fid, m.messageId), threadId: String(m.threadId || m.messageId), folder, folderId: fid,
+    uid: makeUid(fid, id), threadId: String(m.threadId || id), folder, folderId: fid,
     from: snd.name || snd.address, fromAddress: snd.address,
     subject: decodeEntities(m.subject || ''), preview: decodeEntities(m.summary || '').trim(),
-    date: m.receivedTime ? new Date(Number(m.receivedTime)).toISOString() : null,
-    unread: String(m.status) === '0',
-    starred: !!m.flagid && m.flagid !== 'flag_not_set',
+    date: received ? new Date(Number(received)).toISOString() : null,
+    unread: unreadIds ? unreadIds.has(id) : String(m.status).toLowerCase() === 'unread',
+    // List gives "flag_not_set"/"info"/..., search gives 0-3.
+    starred: flag != null && flag !== 'flag_not_set' && String(flag) !== '0' && flag !== '',
     hasAttachments: String(m.hasAttachment) === '1', count: Number(m.threadCount) || 1
   };
+}
+
+async function unreadIdsOf(accountId, fid) {
+  const r = await request('GET', `/accounts/${accountId}/messages/view`, {
+    query: { folderId: fid, status: 'unread', limit: UNREAD_MAX, sortorder: false }
+  });
+  return new Set((r || []).map((m) => String(m.messageId)));
 }
 
 export async function listMessages(folder = FOLDERS.inbox, count = 30, query = '') {
@@ -219,19 +235,24 @@ export async function listMessages(folder = FOLDERS.inbox, count = 30, query = '
   }
   const fid = await folderId(folder);
   if (!fid) return [];
-  const r = await request('GET', `/accounts/${s.accountId}/messages/view`, {
-    query: { folderId: fid, limit: count, sortorder: false }
-  });
-  return (r || []).map((m) => normalizeMessage(m, folder));
+  const [r, unread] = await Promise.all([
+    request('GET', `/accounts/${s.accountId}/messages/view`, { query: { folderId: fid, limit: count, sortorder: false } }),
+    unreadIdsOf(s.accountId, fid)
+  ]);
+  return (r || []).map((m) => normalizeMessage(m, folder, unread));
 }
 
-/** Very light check: unread count of the folder plus the newest message (id and time). */
+/** Light check: unread count of the folder (up to 200) plus the newest message (id and time). */
 export async function quickStatus(folder = FOLDERS.inbox) {
-  const s = await getSession(true);
+  const s = await getSession();
   const fid = await folderId(folder);
-  const f = s.folderList.find((x) => String(x.folderId) === fid);
-  const top = (await request('GET', `/accounts/${s.accountId}/messages/view`, { query: { folderId: fid, limit: 1, sortorder: false } }) || [])[0];
-  return { unseen: Number(f?.unreadCount) || 0, topThread: top ? String(top.messageId) : '', topTime: Number(top?.receivedTime) || 0 };
+  if (!fid) throw new Error('folder not found');
+  const [unread, latest] = await Promise.all([
+    unreadIdsOf(s.accountId, fid),
+    request('GET', `/accounts/${s.accountId}/messages/view`, { query: { folderId: fid, limit: 1, sortorder: false } })
+  ]);
+  const top = (latest || [])[0];
+  return { unseen: unread.size, topThread: top ? String(top.messageId) : '', topTime: Number(top?.receivedTime) || 0 };
 }
 
 export async function unreadCount(folder = FOLDERS.inbox) {
@@ -257,7 +278,7 @@ export async function getMessage(folder, uid) {
     from: snd.name || snd.address, fromAddress: snd.address,
     subject: decodeEntities(details?.subject || ''),
     date: details?.receivedTime ? new Date(Number(details.receivedTime)).toISOString() : null,
-    unread: String(details?.status) === '0',
+    // No `unread` here: the popup keeps the value from the list, which comes from the documented filter.
     to: addrList(details?.toAddress), cc: addrList(details?.ccAddress), messageId: String(mid),
     html, text: htmlToText(html),
     attachments: (att?.attachments || []).map((a) => ({ name: a.attachmentName, size: Number(a.attachmentSize) || 0, type: '' }))
